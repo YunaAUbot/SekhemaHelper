@@ -120,7 +120,7 @@ namespace SekhemaHelper
             this.weightCalculator = new WeightCalculator(Settings);
         }
 
-        public override void OnDisable() => Mem.Close();
+        public override void OnDisable() { HazardRoute.Reset(); Mem.Close(); }
 
         public override void SaveSettings()
         {

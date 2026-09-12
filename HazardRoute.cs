@@ -42,8 +42,24 @@ namespace SekhemaHelper
 
         public static void Draw(SekhemaHelperSettings settings)
         {
+            var areaIdentity = Core.States.InGameStateObject.CurrentAreaInstance;
+            if (observedArea != areaIdentity.AreaHash || observedAddress != areaIdentity.Address)
+            {
+                Reset();
+                observedArea = areaIdentity.AreaHash;
+                observedAddress = areaIdentity.Address;
+            }
             if (!settings.DrawHazardRoute)
+            {
+                if (routeTask != null) Reset();
                 return;
+            }
+            if (routeTask?.IsCompleted == true)
+            {
+                if (routeTask.IsCompletedSuccessfully) routeResult = routeTask.Result;
+                else { _ = routeTask.Exception; routeSig = string.Empty; }
+                routeTask = null;
+            }
 
             try
             {
@@ -283,7 +299,24 @@ namespace SekhemaHelper
         }
 
         private static volatile RouteResult routeResult = new();
-        private static Task routeTask;
+        private static Task<RouteResult> routeTask;
+        private static CancellationTokenSource routeCancellation = new();
+        private static string observedArea = string.Empty;
+        private static IntPtr observedAddress;
+
+        public static void Reset()
+        {
+            var previous = routeCancellation;
+            previous.Cancel();
+            if (routeTask is { } task)
+                _ = task.ContinueWith(t => { _ = t.Exception; previous.Dispose(); }, TaskScheduler.Default);
+            else previous.Dispose();
+            routeCancellation = new();
+            routeTask = null;
+            routeResult = new();
+            routeSig = string.Empty;
+            routeTick = 0;
+        }
         private static long routeTick;
         private static string routeSig = string.Empty;
 
@@ -297,14 +330,16 @@ namespace SekhemaHelper
             private readonly int bpr;
             private readonly HashSet<(int, int)> doors;
             private readonly bool canWalk;
+            private readonly CancellationToken token;
             private readonly Dictionary<(long, long), List<Vector2>> pathCache = new();
             private readonly Dictionary<(long, long), float> distCache = new();
             private readonly Dictionary<(long, long), bool> okCache = new();
 
             // Built from inputs already snapshotted on the render thread (no game-memory access here), so
             // the router is safe to use from the background task.
-            public LegRouter(byte[] wd, int bpr, HashSet<(int, int)> doors, bool canWalk)
+            public LegRouter(byte[] wd, int bpr, HashSet<(int, int)> doors, bool canWalk, CancellationToken token)
             {
+                this.token = token;
                 this.wd = wd;
                 this.bpr = bpr;
                 this.canWalk = canWalk;
@@ -362,7 +397,7 @@ namespace SekhemaHelper
                 // room — pathing it would crawl across the floor through corridors (expensive + visually
                 // wrong), so keep it straight.
                 if (this.canWalk && Vector2.Distance(a, b) <= RouteMaxLegDist)
-                    leg = WalkablePathfinder.FindPath(this.wd, this.bpr, a, b, this.doors, RouteMaxIterations);
+                    leg = WalkablePathfinder.FindPath(this.wd, this.bpr, a, b, this.doors, RouteMaxIterations, this.token);
                 bool ok = leg != null && leg.Count >= 2;
                 if (!ok)
                     leg = new List<Vector2> { a, b };
@@ -420,11 +455,13 @@ namespace SekhemaHelper
             int count = active.Count;
             var startPos = player;
 
+            var token = routeCancellation.Token;
             routeTask = Task.Run(() =>
             {
-                var res = ComputeRoute(wd, bpr, doors, canWalk, orderByWalk, startPos, crystals);
+                var res = ComputeRoute(wd, bpr, doors, canWalk, orderByWalk, startPos, crystals, token);
                 res.Count = count;
-                Interlocked.Exchange(ref routeResult, res); // atomic swap: render thread sees old or new
+                token.ThrowIfCancellationRequested();
+                return res;
             });
         }
 
@@ -433,9 +470,9 @@ namespace SekhemaHelper
         // LegRouter, so each unique pair is pathed at most once.
         private static RouteResult ComputeRoute(
             byte[] wd, int bpr, HashSet<(int, int)> doors, bool canWalk, bool orderByWalk,
-            Vector2 player, List<Vector2> crystals)
+            Vector2 player, List<Vector2> crystals, CancellationToken token)
         {
-            var router = new LegRouter(wd, bpr, doors, canWalk);
+            var router = new LegRouter(wd, bpr, doors, canWalk, token);
 
             // Order by walkable distance for a normal room (a handful of crystals). Guard the O(n^2)
             // distance matrix against a pathological room with many crystals: order by straight line
