@@ -83,13 +83,19 @@ namespace SekhemaHelper
         // is the suffix of its metadata id (…/{Bronze|Silver|Gold}Chest{Content}{1|2|3}). Rank = position
         // in this list; content types not listed share the lowest priority (see ChestPriority.PriorityOf),
         // so a patch adding a type — or the low-value gear chests we deliberately don't rank — won't break.
-        public List<string> ChestPriorityOrder = ChestPriority.DefaultOrder();
+        public List<string> ChestPriorityOrder = DefaultChestOrder();
+
+        internal static List<string> DefaultChestOrder() =>
+            ["GrandSpectrum", "RadiusJewels", "LargeRelic", "Jewels", "Currency", "MediumRelic", "SmallRelic", "Maps", "Generic"];
 
         // Content types the user has switched OFF (un-ticked in the priority table). A disabled type keeps
         // its place in ChestPriorityOrder (so it can be re-enabled without losing its rank) but is treated
         // as unranked — never marked. Empty by default = every listed type is tracked. To track only a few
         // types, disable the rest here. Case-insensitive by content name.
-        public HashSet<string> ChestDisabledContent = ChestPriority.DefaultDisabled();
+        public HashSet<string> ChestDisabledContent = DefaultDisabledChests();
+
+        internal static HashSet<string> DefaultDisabledChests() =>
+            new(System.StringComparer.OrdinalIgnoreCase) { "Currency", "MediumRelic", "SmallRelic", "Maps", "Generic" };
 
         // --- Room interactables on the large map (SEKHEMA_WIP §12) ---
         // Mark only ACTIVE hazard Portals and the un-activated Lever. Both expose a StateMachine whose +0x10

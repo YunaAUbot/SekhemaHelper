@@ -33,25 +33,6 @@ namespace SekhemaHelper
         // type from the list means "don't mark it", not "mark it last".
         private const int UnlistedPriority = 0;
 
-        // Default ranking (top = best). Only the content types worth steering toward are listed; everything
-        // else (Gold/Ring/Amulet/Belt/Generic/armour/weapons/…) is intentionally unranked → lowest.
-        public static List<string> DefaultOrder() => new()
-        {
-            "GrandSpectrum",
-            "RadiusJewels",
-            "LargeRelic",
-            "Jewels",
-            "Currency",
-            "MediumRelic",
-            "SmallRelic",
-            "Maps",
-            "Generic",
-        };
-
-        // Content types disabled (un-ticked) by default — listed for ordering but not marked until enabled.
-        public static System.Collections.Generic.HashSet<string> DefaultDisabled() =>
-            new(StringComparer.OrdinalIgnoreCase) { "Currency", "MediumRelic", "SmallRelic", "Maps", "Generic" };
-
         // Rank of a content type for sorting: higher number = higher priority. Listed-and-enabled types
         // score by their position (top of the list scores highest); unlisted OR user-disabled types score
         // UnlistedPriority (never marked).

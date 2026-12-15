@@ -6,51 +6,6 @@ using System.Numerics;
 
 namespace SekhemaHelper
 {
-    // One room of the Trial floor. Index pair (Layer, Index) is the identity used everywhere.
-    public sealed class SekhemaRoom
-    {
-        public int Layer;
-        public int Index;
-        public readonly List<int> NextConnections = new(); // room indices in Layer+1
-        public bool IsChosen;          // chosen room in its layer (player path)
-        public IntPtr Address;         // FloorData room struct (stride 0x38)
-        public IntPtr ContentFk;       // widget +0x4D8 (reward/affliction FK) — for RoomClassifier
-        public IntPtr WidgetAddr;      // room widget UiElement (content block at +0x4D8)
-
-        public bool HasWidget;
-        public Vector2 ScreenPos;      // widget top-left (screen space)
-        public Vector2 ScreenSize;
-
-        // Filled by RoomClassifier; null until FK->names is wired (SEKHEMA_WIP §8.12).
-        public string RoomType;
-        public string Reward;
-        // The affliction this room imposes (a "Curse"-type reward names a specific affliction). Read
-        // from the FloorData content vector via SanctumPersistentEffects.dat (name @ row+0x28) — pure
-        // game data, NOT the player's active-effect state. Drives AfflictionWeight in WeightCalculator.
-        public string Affliction;
-
-        public Vector2 ScreenCenter => ScreenPos + ScreenSize * 0.5f;
-    }
-
-    public sealed class SekhemaFloor
-    {
-        public readonly List<List<SekhemaRoom>> Layers = new();
-        public int PlayerLayer = -1;
-        public int PlayerRoom = -1;
-        public bool IsValid;
-
-        // diagnostics (for the debug HUD)
-        public IntPtr MapElement;
-        public IntPtr FloorObj;
-        public IntPtr FloorDataAddr;
-        public int WidgetCount;
-        public string Status = "";
-
-        public SekhemaRoom Get(int layer, int room) =>
-            (layer >= 0 && layer < Layers.Count && room >= 0 && room < Layers[layer].Count)
-                ? Layers[layer][room] : null;
-    }
-
     // Reads the runtime FloorData via the chain validated in SEKHEMA_WIP §8.11:
     //   panel(=mapElement) +0x3B8 -> floorObj -> +0x1F8 (or +0x1B0) = FloorData
     public static class SekhemaReader
@@ -61,7 +16,7 @@ namespace SekhemaHelper
         // content vector (FloorData+0x18) holds 14 entries of stride 0x40, whose choices array reads
         // `00 FF FF FF FF FF FF FF` (8 layers, first chosen) and whose counter reads 1 = one choice
         // made. The stale 0x3B8 now reads 0, so the whole plugin degraded to "no FloorData".
-        private const int MapElement_FloorObjPtr = 0x3A0; // field [0x74] (0.5.5; was 0x3B8)
+        private const int MapElement_FloorObjPtr = 0x3A8; // 1.0: 0x3A0 -> 0x3A8 (SanctumTrialMap_UpdateFromFloorObj). // field [0x74] (0.5.5; was 0x3B8)
         private const int FloorObj_Flag25a = 0x25a;
         private const int FloorData_OffActive = 0x1F8;
         private const int FloorData_OffAlt = 0x1B0;
@@ -73,11 +28,6 @@ namespace SekhemaHelper
         private const int RoomStride = 0x38;
         private const int RoomConnFirst = 0x00;
         private const int RoomConnLast = 0x08;
-        // DEAD as of the §4.4 fix: room classification reads the FloorData content vector instead, and
-        // ContentFk is written but never consumed. Left at its 0.5.4 value ON PURPOSE -- it is a
-        // UI-widget field, so it certainly drifted, and guessing a new one would only manufacture a
-        // plausible-looking pointer. Re-verify before reviving any use of it.
-        private const int WidgetContent = 0x4D8;
 
         private const int UiElement_ParentPtr = 0xB8;
 
@@ -151,7 +101,7 @@ namespace SekhemaHelper
                 floor.PlayerRoom = ch == 0xFF ? -1 : ch;
             }
 
-            // Room widgets (screen rect + content FK). The layers-container (D1B0) is a descendant
+            // Room widgets (screen rect). The layers-container (D1B0) is a descendant
             // of the panel; its child count == number of layers. Search a few levels for it instead
             // of hard-coding a path (robust whether `panel` is mapElement or its child).
             var d1b0 = FindLayersContainer(panel, floor.Layers.Count);
@@ -172,7 +122,6 @@ namespace SekhemaHelper
                         room.WidgetAddr = w.Address;
                         room.ScreenPos = w.Position;
                         room.ScreenSize = w.Size;
-                        room.ContentFk = Mem.Read<IntPtr>(w.Address + WidgetContent);
                         floor.WidgetCount++;
                     }
                 }

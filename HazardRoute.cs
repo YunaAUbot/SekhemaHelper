@@ -1,6 +1,8 @@
 namespace SekhemaHelper
 {
     using GameHelper;
+    using GameHelper.Navigation;
+    using System.Runtime.InteropServices;
     using GameHelper.RemoteObjects.Components;
     using GameHelper.RemoteObjects.States.InGameStateObjects;
     using GameHelper.Utils;
@@ -36,8 +38,24 @@ namespace SekhemaHelper
         {
             public uint Id;
             public Vector2 Grid;     // grid position (routing + room clustering)
-            public Vector2 Screen;   // projected large-map screen position
+            public float Height;
             public bool Active;      // StateMachine "deactivated" == 0
+        }
+
+        private static readonly List<Crystal> all = new(), activeRoom = new();
+        private static long nextScan;
+        private static string status = "idle";
+        private static int terrainRevision, cacheHits, generations;
+        public static object GetDiagnostics()
+        {
+            var current = routeResult;
+            return new
+            {
+                status, terrainRevision, cacheHits, generations, busy = routeTask != null,
+                order = current.Order, count = current.Wp.Count,
+                computed = current.Router?.Computed ?? 0, reused = current.Router?.Reused ?? 0,
+                straight = current.Straight, fallback = current.Fallback,
+            };
         }
 
         public static void Draw(SekhemaHelperSettings settings)
@@ -51,13 +69,14 @@ namespace SekhemaHelper
             }
             if (!settings.DrawHazardRoute)
             {
-                if (routeTask != null) Reset();
+                if (terrain != null || routeTask != null) Reset();
+                status = "disabled";
                 return;
             }
             if (routeTask?.IsCompleted == true)
             {
                 if (routeTask.IsCompletedSuccessfully) routeResult = routeTask.Result;
-                else { _ = routeTask.Exception; routeSig = string.Empty; }
+                else { _ = routeTask.Exception; routeInputs = null; status = "worker-failed"; }
                 routeTask = null;
             }
 
@@ -67,12 +86,13 @@ namespace SekhemaHelper
             }
             catch
             {
-                // Never let a draw exception bubble into the plugin host.
+                status = "draw-failed";
             }
         }
 
         private static void DrawInner(SekhemaHelperSettings settings)
         {
+            status = "hidden";
             var gameUi = Core.States.InGameStateObject.GameUi;
             var largeMap = gameUi.LargeMap;
             if (largeMap == null || !largeMap.IsVisible || gameUi.WorldMapPanel.IsVisible)
@@ -100,23 +120,26 @@ namespace SekhemaHelper
             center.X += LargeMapXBias;
             center.Y += LargeMapYBias;
 
-            // ---- Collect every crystal, projected (no filter yet — KeepPlayerRoom needs all of them) ----
-            var all = new List<Crystal>();
-            foreach (var kv in area.AwakeEntities)
+            // Entity discovery is independent of the projection. Refresh active states
+            // faster than the route throttle; map pan/zoom remains frame-accurate.
+            long now = Environment.TickCount64;
+            if (now >= nextScan)
             {
-                var e = kv.Value;
-                if (e == null || string.IsNullOrEmpty(e.Path) || !e.Path.EndsWith(HazardPathSuffix))
-                    continue;
-                if (!e.TryGetComponent<Render>(out var r))
-                    continue;
-
-                var grid = new Vector2(r.GridPosition.X, r.GridPosition.Y);
-                var delta = grid - trackingPos;
-                float deltaZ = (r.TerrainHeight - trackingHeight) / 10.86957f;
-                var screen = center + new Vector2((delta.X - delta.Y) * cos, (deltaZ - (delta.X + delta.Y)) * sin);
-
-                all.Add(new Crystal { Id = e.Id, Grid = grid, Screen = screen, Active = IsActive(e) });
+                nextScan = now + 100;
+                all.Clear();
+                foreach (var kv in area.AwakeEntities)
+                {
+                    var e = kv.Value;
+                    if (e == null || string.IsNullOrEmpty(e.Path) ||
+                        !e.Path.EndsWith(HazardPathSuffix, StringComparison.Ordinal) ||
+                        !e.TryGetComponent<Render>(out var r)) continue;
+                    all.Add(new Crystal { Id = e.Id, Grid = new(r.GridPosition.X, r.GridPosition.Y),
+                        Height = r.TerrainHeight, Active = IsActive(e) });
+                }
+                if (settings.HazardIdGroupGap > 0) all.Sort(static (a, b) => a.Id.CompareTo(b.Id));
             }
+            status = "no-active-room";
+            if (all.Count == 0) return;
 
             var dl = ImGui.GetForegroundDrawList();
             var font = ImGui.GetFont();
@@ -135,7 +158,10 @@ namespace SekhemaHelper
                 {
                     var text = c.Id.ToString();
                     var ts = ImGui.CalcTextSize(text);
-                    var at = new Vector2(c.Screen.X - (ts.X * 0.5f), c.Screen.Y - (ts.Y * 0.5f) - 14f);
+                    var delta = c.Grid - trackingPos;
+                    float deltaZ = (c.Height - trackingHeight) / 10.86957f;
+                    var screen = center + new Vector2((delta.X - delta.Y) * cos, (deltaZ - (delta.X + delta.Y)) * sin);
+                    var at = screen - ts * 0.5f - new Vector2(0, 14f);
                     var pad = new Vector2(3f, 1f);
                     dl.AddRectFilled(at - pad, at + ts + pad, plateCol, 2f);
                     dl.AddText(font, fontPx, at + new Vector2(1f, 1f), shadow, text);
@@ -144,7 +170,8 @@ namespace SekhemaHelper
             }
 
             // ---- Route: only the player's CURRENT room, active crystals only ----
-            var route = new List<Crystal>();
+            var route = activeRoom;
+            route.Clear();
 
             // DEBUG override: force the route through an EXPLICIT crystal-id set (ignoring active/collected
             // state, the id-group room split AND the inside-room gate). Lets a known scenario be reproduced
@@ -189,6 +216,7 @@ namespace SekhemaHelper
             // the terrain — not straight-line distance through walls. Cached/throttled (grid-space),
             // then re-projected every frame so it tracks map pan/zoom.
             MaybeRecomputeRoute(area, settings, trackingPos, route);
+            status = routeTask != null ? "computing" : routeInputs == null ? "worker-failed" : "ready";
             var result = routeResult;
             var wpGrid = result.Wp;
             var legs = result.Legs;
@@ -214,7 +242,7 @@ namespace SekhemaHelper
                 int bpr = area.TerrainMetadata.BytesPerRow;
                 if (wd != null && wd.Length > 0 && bpr > 0)
                 {
-                    var doors = LineWalker.BuildDoorOverrideMap(area);
+                    var doors = terrain?.Doors;
                     int radius = (int)settings.HazardDebugWalkableRadius;
                     // Adaptive step: the painted cell count stays ~constant as the radius grows (a bigger
                     // radius just paints coarser cells), so a huge area can't tank the frame rate.
@@ -279,13 +307,6 @@ namespace SekhemaHelper
         // is off the render thread, it uses the FULL iteration budget — no per-leg cap to tune, no
         // straight-line fallback from running out of budget mid-room.
         private const long RouteRecomputeIntervalMs = 250; // throttle: launch a rebuild at most ~4x/sec
-        private const int RouteMaxIterations = WalkablePathfinder.DefaultMaxIterations; // full budget (off-thread)
-
-        // Legs whose straight-line span exceeds this stay straight (no A*). The crystals are already
-        // clustered to the player's single room (PlayerRoomByIdGroup), so cross-room pathing isn't a
-        // concern — the only real cap is A*'s own DefaultMaxDistance, beyond which FindPath returns null
-        // and the leg degrades to a straight segment anyway.
-        private const float RouteMaxLegDist = WalkablePathfinder.DefaultMaxDistance;
         private const int RouteMaxWalkableOrderCount = 24;  // above this, order by straight line (matrix is O(n^2))
 
         // The completed route (grid space), swapped in atomically by the background task and read by the
@@ -295,7 +316,9 @@ namespace SekhemaHelper
             public List<Vector2> Wp = new();              // ordered crystal grid positions (visit order)
             public List<List<Vector2>> Legs = new();      // per-leg walkable path (player->1, 1->2, ...)
             public List<string> Info = new();             // per-leg debug label (span + A*/straight)
-            public int Count = -1;                        // crystal count this result was built for
+            public CrystalLegs Router;
+            public string Order = "none", Fallback;
+            public int Straight;
         }
 
         private static volatile RouteResult routeResult = new();
@@ -314,193 +337,91 @@ namespace SekhemaHelper
             routeCancellation = new();
             routeTask = null;
             routeResult = new();
-            routeSig = string.Empty;
-            routeTick = 0;
+            routeInputs = null;
+            terrain = null;
+            routeTick = nextScan = 0;
+            all.Clear();
+            activeRoom.Clear();
+            status = "idle";
         }
         private static long routeTick;
-        private static string routeSig = string.Empty;
+        private static CrystalTerrain terrain;
+        private static List<Vector2> routeInputs;
+        private static (int X, int Y) playerBucket;
 
-        // Computes and MEMOIZES walkable A* paths between route points, so the visit order and the drawn
-        // legs share one set of terrain-aware distances (each unique pair is pathed at most once per
-        // rebuild). Falls back to a straight segment (and its Euclidean length) when walkable routing is
-        // off, the points are farther apart than a single room, or A* finds no path.
-        private sealed class LegRouter
-        {
-            private readonly byte[] wd;
-            private readonly int bpr;
-            private readonly HashSet<(int, int)> doors;
-            private readonly bool canWalk;
-            private readonly CancellationToken token;
-            private readonly Dictionary<(long, long), List<Vector2>> pathCache = new();
-            private readonly Dictionary<(long, long), float> distCache = new();
-            private readonly Dictionary<(long, long), bool> okCache = new();
-
-            // Built from inputs already snapshotted on the render thread (no game-memory access here), so
-            // the router is safe to use from the background task.
-            public LegRouter(byte[] wd, int bpr, HashSet<(int, int)> doors, bool canWalk, CancellationToken token)
-            {
-                this.token = token;
-                this.wd = wd;
-                this.bpr = bpr;
-                this.canWalk = canWalk;
-                this.doors = doors;
-            }
-
-            // Walkable path from a to b for DRAWING, oriented a -> b.
-            public List<Vector2> Path(Vector2 a, Vector2 b)
-            {
-                var path = this.Compute(a, b);
-                // Compute() caches under an unordered key, so a hit may be oriented b -> a; flip it back.
-                if (path.Count >= 2 &&
-                    Vector2.DistanceSquared(path[0], a) > Vector2.DistanceSquared(path[path.Count - 1], a))
-                {
-                    var rev = new List<Vector2>(path);
-                    rev.Reverse();
-                    return rev;
-                }
-                return path;
-            }
-
-            // Walkable path LENGTH from a to b, for ordering. Direction-agnostic.
-            public float Dist(Vector2 a, Vector2 b)
-            {
-                var key = Key(a, b);
-                if (this.distCache.TryGetValue(key, out var d))
-                    return d;
-                var path = this.Compute(a, b);
-                float len;
-                if (path.Count < 2)
-                {
-                    len = Vector2.Distance(a, b);
-                }
-                else
-                {
-                    len = 0f;
-                    for (int i = 1; i < path.Count; i++)
-                        len += Vector2.Distance(path[i - 1], path[i]);
-                }
-                this.distCache[key] = len;
-                return len;
-            }
-
-            // True when the leg between a and b is a real A* path (not a straight fallback). For debug.
-            public bool Walkable(Vector2 a, Vector2 b)
-                => this.okCache.TryGetValue(Key(a, b), out var ok) && ok;
-
-            private List<Vector2> Compute(Vector2 a, Vector2 b)
-            {
-                var key = Key(a, b);
-                if (this.pathCache.TryGetValue(key, out var cached))
-                    return cached;
-                List<Vector2> leg = null;
-                // Only A* within a room's reach. A longer leg means the two points aren't in the same
-                // room — pathing it would crawl across the floor through corridors (expensive + visually
-                // wrong), so keep it straight.
-                if (this.canWalk && Vector2.Distance(a, b) <= RouteMaxLegDist)
-                    leg = WalkablePathfinder.FindPath(this.wd, this.bpr, a, b, this.doors, RouteMaxIterations, this.token);
-                bool ok = leg != null && leg.Count >= 2;
-                if (!ok)
-                    leg = new List<Vector2> { a, b };
-                this.pathCache[key] = leg;
-                this.okCache[key] = ok;
-                return leg;
-            }
-
-            private static (long, long) Key(Vector2 a, Vector2 b)
-            {
-                long ka = ((long)(int)a.X << 32) | (uint)(int)a.Y;
-                long kb = ((long)(int)b.X << 32) | (uint)(int)b.Y;
-                return ka <= kb ? (ka, kb) : (kb, ka); // unordered: A* path length is ~symmetric
-            }
-        }
-
-        // RENDER THREAD: decide whether to launch a (background) route rebuild. Snapshots all inputs the
-        // A* needs — the walkability grid, bytes-per-row and the door-override map (built here because it
-        // reads game memory) plus the crystal grid positions — then hands them to a Task. Never blocks:
-        // if a rebuild is already running, or the throttle hasn't elapsed, or nothing changed, it returns
-        // immediately and the caller draws the last completed result.
+        // Render thread: check terrain AND door cells before accepting an unchanged
+        // player/room. A missing grid may arrive after a straight fallback was drawn.
         private static void MaybeRecomputeRoute(
             AreaInstance area, SekhemaHelperSettings settings, Vector2 player, List<Crystal> active)
         {
-            if (routeTask != null && !routeTask.IsCompleted)
-                return; // a rebuild is in flight — keep drawing the previous result
             long now = Environment.TickCount64;
-            if ((now - routeTick) < RouteRecomputeIntervalMs)
-                return; // throttle: at most ~4 rebuilds/sec
-
-            // Coarse signature over the INPUT set (the visit order is an OUTPUT, so it must NOT be part of
-            // the key): W/S flag + bucketed player + crystal positions in entity order. A stationary
-            // player with an unchanged crystal set never recomputes.
-            var sb = new StringBuilder();
-            sb.Append(settings.HazardWalkableRoute ? 'W' : 'S');
-            sb.Append((int)(player.X / 20f)).Append(',').Append((int)(player.Y / 20f)).Append(';');
-            foreach (var c in active)
-                sb.Append((int)c.Grid.X).Append(',').Append((int)c.Grid.Y).Append(';');
-            var sig = sb.ToString();
-
+            if (now - routeTick < RouteRecomputeIntervalMs) return;
             routeTick = now;
-            if (sig == routeSig && routeResult.Count == active.Count)
-                return; // unchanged
-            routeSig = sig;
-
-            // Snapshot the game-memory-backed inputs on THIS (render) thread; the task only touches copies.
-            var wd = area.GridWalkableData;
-            var bpr = area.TerrainMetadata.BytesPerRow;
-            bool canWalk = settings.HazardWalkableRoute && wd != null && wd.Length > 0 && bpr > 0;
-            var doors = canWalk ? LineWalker.BuildDoorOverrideMap(area) : null;
-            bool orderByWalk = active.Count <= RouteMaxWalkableOrderCount;
-            var crystals = new List<Vector2>(active.Count);
-            foreach (var c in active)
-                crystals.Add(c.Grid);
-            int count = active.Count;
-            var startPos = player;
-
-            var token = routeCancellation.Token;
-            routeTask = Task.Run(() =>
+            bool walk = settings.HazardWalkableRoute;
+            bool needDoors = walk || (settings.DebugEnable && settings.HazardDebugDrawWalkable);
+            var data = needDoors ? area.GridWalkableData : null;
+            int stride = needDoors ? area.TerrainMetadata.BytesPerRow : 0;
+            var doors = data != null && stride > 0 && data.Length >= stride ? LineWalker.BuildDoorOverrideMap(area) : null;
+            if (terrain == null || !terrain.Matches(data, stride, doors, walk))
             {
-                var res = ComputeRoute(wd, bpr, doors, canWalk, orderByWalk, startPos, crystals, token);
-                res.Count = count;
-                token.ThrowIfCancellationRequested();
-                return res;
-            });
+                if (routeTask is { } stale)
+                {
+                    var previous = routeCancellation;
+                    previous.Cancel();
+                    _ = stale.ContinueWith(t => { _ = t.Exception; previous.Dispose(); }, TaskScheduler.Default);
+                    routeCancellation = new();
+                    routeTask = null;
+                }
+                terrain = new CrystalTerrain(data, stride, doors, walk);
+                terrainRevision++;
+                routeInputs = null;
+                routeResult = new();
+            }
+
+            if (routeTask != null) return;
+            var bucket = ((int)(player.X / 20f), (int)(player.Y / 20f));
+            if (routeInputs != null && playerBucket == bucket && routeInputs.Count == active.Count)
+            {
+                int i = 0;
+                while (i < active.Count && routeInputs[i] == active[i].Grid) i++;
+                if (i == active.Count) { cacheHits++; return; }
+            }
+            var crystals = new List<Vector2>(active.Count);
+            foreach (var c in active) crystals.Add(c.Grid);
+            routeInputs = crystals;
+            playerBucket = bucket;
+            var snapshot = terrain;
+            var last = routeResult.Router;
+            var token = routeCancellation.Token;
+            generations++;
+            routeTask = Task.Run(() => ComputeRoute(snapshot, last, player, crystals, token), token);
         }
 
-        // BACKGROUND THREAD: pure compute over the snapshotted inputs (no game-memory access). Orders the
-        // crystals by walkable distance, then builds each leg's walkable A* path. Both share one memoized
-        // LegRouter, so each unique pair is pathed at most once.
-        private static RouteResult ComputeRoute(
-            byte[] wd, int bpr, HashSet<(int, int)> doors, bool canWalk, bool orderByWalk,
+        private static RouteResult ComputeRoute(CrystalTerrain snapshot, CrystalLegs previous,
             Vector2 player, List<Vector2> crystals, CancellationToken token)
         {
-            var router = new LegRouter(wd, bpr, doors, canWalk, token);
-
-            // Order by walkable distance for a normal room (a handful of crystals). Guard the O(n^2)
-            // distance matrix against a pathological room with many crystals: order by straight line
-            // there, but still DRAW each leg along the terrain.
-            Func<Vector2, Vector2, float> dist = orderByWalk
-                ? router.Dist
-                : (a, b) => Vector2.Distance(a, b);
-
-            var order = RouteOrder(crystals, player, dist);
-
-            var wp = new List<Vector2>(order.Count);
-            foreach (var idx in order)
-                wp.Add(crystals[idx]);
-
-            var pts = new List<Vector2>(wp.Count + 1) { player };
-            pts.AddRange(wp);
-            var legs = new List<List<Vector2>>(wp.Count);
-            for (int k = 0; k < wp.Count; k++)
-                legs.Add(router.Path(pts[k], pts[k + 1]));
-
-            // Per-leg diagnostics (drawn only when Debug is on): straight-line span + whether the leg is a
-            // real A* path or a straight fallback. Tells us why a leg goes through walls (too far vs A*
-            // found no walkable path).
-            var info = new List<string>(wp.Count);
-            for (int k = 0; k < wp.Count; k++)
-                info.Add($"{Vector2.Distance(pts[k], pts[k + 1]):0} {(router.Walkable(pts[k], pts[k + 1]) ? "A*" : "straight")}");
-
-            return new RouteResult { Wp = wp, Legs = legs, Info = info };
+            var router = new CrystalLegs(snapshot, previous, token);
+            bool walkOrder = snapshot.CanWalk && crystals.Count <= RouteMaxWalkableOrderCount;
+            var order = RouteOrder(crystals, player, walkOrder ? router.Dist : Vector2.Distance);
+            var result = new RouteResult { Router = router, Order = walkOrder ? "walkable" : "straight" };
+            var from = player;
+            foreach (int i in order)
+            {
+                token.ThrowIfCancellationRequested();
+                var to = crystals[i];
+                var leg = router.Oriented(from, to);
+                result.Wp.Add(to);
+                result.Legs.Add(leg.Path);
+                result.Info.Add($"{Vector2.Distance(from, to):0} {leg.Reason}");
+                if (leg.Reason != "A*")
+                {
+                    result.Straight++;
+                    result.Fallback ??= leg.Reason;
+                }
+                from = to;
+            }
+            router.Complete();
+            return result;
         }
 
         // Parse a comma/space separated list of crystal entity ids (Debug override). Returns false when
@@ -686,9 +607,9 @@ namespace SekhemaHelper
         // True if the player is within the room's crystal bounding box, expanded by margin. Defines
         // "the player is in this crystal room" geometrically — keeps the route hidden when the player
         // is in an adjacent, non-crystal room whose nearest crystal group is just across a wall.
-        private static bool PlayerInsideRoom(List<Crystal> room, Vector2 player, float margin)
+        private static bool PlayerInsideRoom(ReadOnlySpan<Crystal> room, Vector2 player, float margin)
         {
-            if (room.Count == 0)
+            if (room.IsEmpty)
                 return false;
 
             float minX = float.MaxValue, minY = float.MaxValue, maxX = float.MinValue, maxY = float.MinValue;
@@ -704,47 +625,21 @@ namespace SekhemaHelper
                    player.Y >= minY - margin && player.Y <= maxY + margin;
         }
 
-        private static List<Crystal> PlayerRoomByIdGroup(List<Crystal> all, Vector2 player, int maxIdGap)
+        private static ReadOnlySpan<Crystal> PlayerRoomByIdGroup(List<Crystal> all, Vector2 player, int maxIdGap)
         {
-            if (all.Count <= 1 || maxIdGap <= 0)
-                return all;
-
-            var sorted = new List<Crystal>(all);
-            sorted.Sort((a, b) => a.Id.CompareTo(b.Id));
-
-            // Split into id-contiguous groups (gap > maxIdGap => new room).
-            var groups = new List<List<Crystal>>();
-            var cur = new List<Crystal> { sorted[0] };
-            for (int i = 1; i < sorted.Count; i++)
+            var sorted = CollectionsMarshal.AsSpan(all);
+            if (sorted.Length <= 1 || maxIdGap <= 0) return sorted;
+            int nearest = 0;
+            float best = float.MaxValue;
+            for (int i = 0; i < sorted.Length; i++)
             {
-                if (sorted[i].Id - sorted[i - 1].Id > (uint)maxIdGap)
-                {
-                    groups.Add(cur);
-                    cur = new List<Crystal>();
-                }
-
-                cur.Add(sorted[i]);
+                float distance = Vector2.DistanceSquared(player, sorted[i].Grid);
+                if (distance < best) { best = distance; nearest = i; }
             }
-
-            groups.Add(cur);
-
-            // Pick the group (room) that owns the crystal nearest the player.
-            List<Crystal> best = null;
-            float bestSq = float.MaxValue;
-            foreach (var g in groups)
-            {
-                foreach (var c in g)
-                {
-                    float d = Vector2.DistanceSquared(player, c.Grid);
-                    if (d < bestSq)
-                    {
-                        bestSq = d;
-                        best = g;
-                    }
-                }
-            }
-
-            return best ?? all;
+            int first = nearest, last = nearest;
+            while (first > 0 && sorted[first].Id - sorted[first - 1].Id <= (uint)maxIdGap) first--;
+            while (last + 1 < sorted.Length && sorted[last + 1].Id - sorted[last].Id <= (uint)maxIdGap) last++;
+            return sorted[first..(last + 1)];
         }
 
         // Greedy nearest-neighbour tour from the player, then a 2-opt pass to untangle crossings. The

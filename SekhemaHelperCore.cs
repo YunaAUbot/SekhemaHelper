@@ -16,7 +16,7 @@ namespace SekhemaHelper
     using System.Runtime.InteropServices;
     using System.Text;
 
-    public sealed class SekhemaHelperCore : PCore<SekhemaHelperSettings>
+    public sealed class SekhemaHelperCore : PCore<SekhemaHelperSettings>, IDiagnosticProvider
     {
         private string SettingPathname => Path.Join(DllDirectory, "config", "settings.txt");
 
@@ -29,6 +29,16 @@ namespace SekhemaHelper
         private string LF(string key, string fallback, params object[] args) => this.Loc.F(key, fallback, args);
 
         private WeightCalculator weightCalculator;
+        private readonly RoomPlan roomPlan = new();
+        private SekhemaFloor classifiedFloor;
+        private byte[] roomSnapshot = Array.Empty<byte>(), roomBuffer = Array.Empty<byte>();
+        private bool roomPlanVisible;
+        public object GetDiagnostics() => new
+        {
+            roomPlanVisible,
+            rooms = roomPlan.GetDiagnostics(),
+            crystals = HazardRoute.GetDiagnostics(),
+        };
         private bool dumpRequested;
         private bool scanHonourRequested;
         private bool scanHonourByValueRequested;
@@ -120,7 +130,13 @@ namespace SekhemaHelper
             this.weightCalculator = new WeightCalculator(Settings);
         }
 
-        public override void OnDisable() { HazardRoute.Reset(); Mem.Close(); }
+        public override void OnDisable()
+        {
+            this.classifiedFloor = null;
+            this.roomPlan.Invalidate();
+            HazardRoute.Reset();
+            Mem.Close();
+        }
 
         public override void SaveSettings()
         {
@@ -256,7 +272,7 @@ namespace SekhemaHelper
             {
                 ColorSwatch(this.L("sk.selected_marker_color", "Selected Marker Color"), ref Settings.ChestMarkerColor);
                 ImGui.SliderFloat(this.L("sk.chest_marker_radius", "Chest Marker Radius"), ref Settings.ChestMarkerRadius, 4f, 24f);
-                Settings.ChestPriorityOrder ??= ChestPriority.DefaultOrder();
+                Settings.ChestPriorityOrder ??= SekhemaHelperSettings.DefaultChestOrder();
                 Settings.ChestDisabledContent ??= new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
                 if (ImGui.TreeNode(this.Loc.Title("sk.content_priority", "Content priority (top = best)", "sk_content_priority")))
                 {
@@ -305,8 +321,8 @@ namespace SekhemaHelper
                     }
                     if (ImGui.Button(this.L("sk.reset_chest_priority", "Reset chest priority order")))
                     {
-                        Settings.ChestPriorityOrder = ChestPriority.DefaultOrder();
-                        Settings.ChestDisabledContent = ChestPriority.DefaultDisabled();
+                        Settings.ChestPriorityOrder = SekhemaHelperSettings.DefaultChestOrder();
+                        Settings.ChestDisabledContent = SekhemaHelperSettings.DefaultDisabledChests();
                     }
                     ImGui.TreePop();
                 }
@@ -361,7 +377,7 @@ namespace SekhemaHelper
         // One collapsible group of {name → weight} sliders. Edits the dictionary value in place.
         // `title` is the (localized) display label; `id` is a stable, language-independent ImGui id so
         // the collapse state and per-slider ids don't reset when the UI language changes.
-        private static void DrawWeightGroup(string title, string id, Dictionary<string, float> weights)
+        private void DrawWeightGroup(string title, string id, Dictionary<string, float> weights)
         {
             if (weights == null || weights.Count == 0)
                 return;
@@ -376,7 +392,10 @@ namespace SekhemaHelper
             {
                 float v = weights[key];
                 if (ImGui.DragFloat(key, ref v, 10f, -1_000_000f, 1_000_000f, "%.0f"))
+                {
                     weights[key] = v;
+                    this.roomPlan.Invalidate();
+                }
             }
             ImGui.Unindent();
             ImGui.PopID();
@@ -384,10 +403,14 @@ namespace SekhemaHelper
 
         public override void DrawUI()
         {
+            this.roomPlanVisible = false;
             // Draw while the game OR GameHelper itself is foreground (so config/debug is visible too).
-            bool ghForeground = Process.GetCurrentProcess().MainWindowHandle == GetForegroundWindow();
-            if (!Core.Process.Foreground && !ghForeground)
-                return;
+            if (!Core.Process.Foreground)
+            {
+                using var process = Process.GetCurrentProcess();
+                if (process.MainWindowHandle != GetForegroundWindow())
+                    return;
+            }
 
             var drawList = ImGui.GetBackgroundDrawList();
 
@@ -427,7 +450,9 @@ namespace SekhemaHelper
             var panel = gameUi?.SekhemasTrialMapPanel;
             if (panel == null)
             {
-                DebugHud(drawList, "panel = null (not in Trial?)");
+                this.classifiedFloor = null;
+                if (Settings.DebugEnable)
+                    DebugHud(drawList, "panel = null (not in Trial?)");
                 return;
             }
 
@@ -457,14 +482,28 @@ namespace SekhemaHelper
                 DrawResourcesHud(drawList);
             if (!panel.IsVisible)
             {
-                DebugHud(drawList, $"panel 0x{panel.Address.ToInt64():X} not visible (map closed)");
+                this.classifiedFloor = null;
+                if (Settings.DebugEnable)
+                    DebugHud(drawList, $"panel 0x{panel.Address.ToInt64():X} not visible (map closed)");
+                return;
+            }
+
+            bool needRooms = Settings.DebugEnable || Settings.DrawBestPath || this.dumpRequested ||
+                this.researchNewFloorRequested || this.researchRecordRoomRequested || this.researchSaveFloorRequested;
+            if (!needRooms)
+            {
+                UpdatePanelResources(panel.Address);
                 return;
             }
 
             var floor = SekhemaReader.Read(panel);
-            DebugHud(drawList, $"panel 0x{panel.Address.ToInt64():X}  {floor.Status}");
+            if (Settings.DebugEnable)
+                DebugHud(drawList, $"panel 0x{panel.Address.ToInt64():X}  {floor.Status}");
             if (!floor.IsValid)
+            {
+                this.classifiedFloor = null;
                 return;
+            }
 
             if (this.dumpRequested)
             {
@@ -472,19 +511,19 @@ namespace SekhemaHelper
                 DumpFk(floor);
             }
 
-            ClassifyRooms(floor);
+            var classified = this.ClassifyRooms(floor);
 
             // Room-mapping research harness (ground-truth collection across floors). Handled here so the
             // classified `floor` (revealed ids) and the open-map FloorData are both available.
             if (this.researchNewFloorRequested)
             {
                 this.researchNewFloorRequested = false;
-                FloorResearch.NewFloor(floor);
+                FloorResearch.NewFloor(classified);
             }
             if (this.researchRecordRoomRequested)
             {
                 this.researchRecordRoomRequested = false;
-                FloorResearch.RecordRoom(floor);
+                FloorResearch.RecordRoom(classified);
             }
             if (this.researchSaveFloorRequested)
             {
@@ -492,13 +531,15 @@ namespace SekhemaHelper
                 FloorResearch.SaveFloor(Path.Join(DllDirectory, "config", "sekhema_research"));
             }
 
-            this.weightCalculator ??= new WeightCalculator(Settings);
             // Live water + key counts from the visible map panel's counter text (docs §4.7.9 / §4.6).
             // Cached so the HUD can keep showing them once the map closes.
-            var uiWater = ReadSacredWaterFromUi(panel.Address);
-            if (uiWater >= 0)
-                liveWater = uiWater;
-            CacheKeysFrom(panel.Address, BronzeKeyIndexPath, SilverKeyIndexPath, GoldKeyIndexPath);
+            UpdatePanelResources(panel.Address);
+
+            bool showWeights = Settings.DebugEnable;
+            if (!showWeights && !Settings.DrawBestPath)
+                return;
+
+            this.weightCalculator ??= new WeightCalculator(Settings);
 
             // Player defensive stats for the dynamic affliction model (a "no Armour" curse hurts an
             // armour build far more than an evasion one). Best-effort; 0 when unknown → dynamic terms
@@ -515,32 +556,23 @@ namespace SekhemaHelper
             this.weightCalculator.Water = liveWater;
             this.weightCalculator.HonourPct = liveHonourPct;
 
-            // Weights per room.
-            var weights = new Dictionary<(int, int), double>();
-            var debugTexts = new Dictionary<(int, int), string>();
-            for (int l = 0; l < floor.Layers.Count; l++)
-                for (int r = 0; r < floor.Layers[l].Count; r++)
-                {
-                    var (w, dbg) = this.weightCalculator.Calculate(floor.Layers[l][r]);
-                    weights[(l, r)] = w;
-                    debugTexts[(l, r)] = dbg;
-                }
-
-            if (Settings.DebugEnable)
+            this.roomPlan.Update(classified, Settings, this.weightCalculator);
+            this.roomPlanVisible = true;
+            if (showWeights)
             {
                 foreach (var layer in floor.Layers)
                     foreach (var room in layer)
                     {
                         if (!room.HasWidget)
                             continue;
-                        var txt = $"W:{weights[(room.Layer, room.Index)]:F0}\n{debugTexts[(room.Layer, room.Index)]}";
+                        var txt = this.roomPlan.Labels[(room.Layer, room.Index)];
                         drawList.AddText(room.ScreenPos, ImGuiHelper.Color(Settings.TextColor), txt);
                     }
             }
 
             if (Settings.DrawBestPath)
             {
-                var path = PathFinder.FindBestPath(floor, weights);
+                var path = this.roomPlan.Path;
                 uint color = ImGuiHelper.Color(Settings.BestPathColor);
                 foreach (var (l, r) in path)
                 {
@@ -598,6 +630,13 @@ namespace SekhemaHelper
             return v;
         }
 
+        private static void UpdatePanelResources(IntPtr panel)
+        {
+            var water = ReadSacredWaterFromUi(panel);
+            if (water >= 0) liveWater = water;
+            CacheKeysFrom(panel, BronzeKeyIndexPath, SilverKeyIndexPath, GoldKeyIndexPath);
+        }
+
         // Classify each revealed room from the FloorData content vector (FloorData+0x18, stride 0x40),
         // each entry keyed by (layer,room) in its first two bytes and carrying up to 3 content FK
         // pairs {row, table} at +0x08 + k*0x10:
@@ -608,32 +647,39 @@ namespace SekhemaHelper
         // client patch left empty — every room then fell back to base weight, so editing the weight
         // tables had no effect on the chosen path. Only revealed rooms have entries in this vector;
         // deeper rooms stay unclassified (weight = base).
-        private static void ClassifyRooms(SekhemaFloor floor)
+        private SekhemaFloor ClassifyRooms(SekhemaFloor floor)
         {
-            if (floor.FloorDataAddr == IntPtr.Zero)
-                return;
             var first = Mem.Read<IntPtr>(floor.FloorDataAddr + 0x18);
             var last = Mem.Read<IntPtr>(floor.FloorDataAddr + 0x20);
-            if (first == IntPtr.Zero || last.ToInt64() <= first.ToInt64())
-                return;
-            long count = (last.ToInt64() - first.ToInt64()) / 0x40;
-            for (long i = 0; i < count && i < 512; i++)
+            int count = first == IntPtr.Zero ? 0 : (int)Math.Clamp((last.ToInt64() - first.ToInt64()) / 0x40, 0, 512);
+            int size = count * 0x40;
+            if (roomBuffer.Length != size) roomBuffer = new byte[size];
+            if (size != 0 && !Mem.ReadInto(first, roomBuffer))
             {
-                var e = first + (int)(i * 0x40);
-                int layer = Mem.Read<byte>(e + 0x00);
-                int idx = Mem.Read<byte>(e + 0x01);
+                classifiedFloor = null;
+                return floor;
+            }
+            // The vector can reveal a different room in-place, without changing its
+            // address or length. Compare the entries, not just the vector header.
+            if (floor.SameGraph(classifiedFloor) && roomBuffer.AsSpan().SequenceEqual(roomSnapshot))
+                return classifiedFloor;
+            (roomSnapshot, roomBuffer) = (roomBuffer, roomSnapshot);
+            bool resolved = true;
+            for (int i = 0; i < count; i++)
+            {
+                var entry = roomSnapshot.AsSpan(i * 0x40, 0x40);
+                int layer = entry[0], idx = entry[1];
                 var room = floor.Get(layer, idx);
                 if (room == null)
                     continue;
                 for (int k = 0; k < 3; k++)
                 {
-                    var rowPtr = Mem.Read<IntPtr>(e + 0x08 + k * 0x10);
-                    var tablePtr = Mem.Read<IntPtr>(e + 0x10 + k * 0x10);
+                    var rowPtr = MemoryMarshal.Read<IntPtr>(entry[(0x08 + k * 0x10)..]);
+                    var tablePtr = MemoryMarshal.Read<IntPtr>(entry[(0x10 + k * 0x10)..]);
                     if (rowPtr == IntPtr.Zero || tablePtr == IntPtr.Zero)
                         continue;
                     var tpath = Mem.ReadWideString(Mem.Read<IntPtr>(tablePtr + 0x08), 96);
-                    if (string.IsNullOrEmpty(tpath))
-                        continue;
+                    if (string.IsNullOrEmpty(tpath)) { resolved = false; continue; }
 
                     if (tpath.IndexOf("SanctumPersistentEffects", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
@@ -642,12 +688,12 @@ namespace SekhemaHelper
                         var name = Mem.ReadWideString(Mem.Read<IntPtr>(rowPtr + 0x28), 48);
                         if (!string.IsNullOrEmpty(name))
                             room.Affliction = name;
+                        else resolved = false;
                     }
                     else if (tpath.IndexOf("SanctumRooms", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         var id = Mem.ReadWideString(Mem.Read<IntPtr>(rowPtr + 0x00), 64);
-                        if (string.IsNullOrEmpty(id))
-                            continue;
+                        if (string.IsNullOrEmpty(id)) { resolved = false; continue; }
                         if (id.IndexOf("Treasure", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
                             var rw = MapReward(id);
@@ -663,6 +709,8 @@ namespace SekhemaHelper
                     }
                 }
             }
+            classifiedFloor = resolved ? floor : null;
+            return floor;
         }
 
         // Map the SanctumRooms.Id token (parts[1]) to the in-game DISPLAY name the player sees, which
@@ -834,7 +882,7 @@ namespace SekhemaHelper
         // displayed number is the std::wstring at leaf+0x490). -1 if unresolved/non-numeric.
         private static int ReadKeyFromUi(IntPtr root, int[] indexPath)
         {
-            var leaf = ResolveByIndex(root, indexPath, out _);
+            var leaf = ResolveByIndex(root, indexPath);
             return leaf == IntPtr.Zero ? -1 : ParseDigits(Mem.ReadStdWString(leaf + WaterTextWStringOffset));
         }
 
@@ -859,11 +907,21 @@ namespace SekhemaHelper
         {
             if (string.IsNullOrEmpty(text))
                 return -1;
-            var digits = new StringBuilder(text.Length);
+            int value = 0;
+            bool foundDigit = false;
             foreach (var ch in text)
-                if (ch >= '0' && ch <= '9')
-                    digits.Append(ch);
-            return digits.Length > 0 && int.TryParse(digits.ToString(), out var v) ? v : -1;
+            {
+                if (ch < '0' || ch > '9')
+                    continue;
+
+                int digit = ch - '0';
+                if (value > (int.MaxValue - digit) / 10)
+                    return -1;
+
+                value = value * 10 + digit;
+                foundDigit = true;
+            }
+            return foundDigit ? value : -1;
         }
 
         // Honour percentage from the honour bar fill geometry (docs §4.7.10). Resolve the FILL leaf by
@@ -904,7 +962,7 @@ namespace SekhemaHelper
             if (root == IntPtr.Zero)
                 return IntPtr.Zero;
 
-            var byIdx = ResolveByIndex(root, indexPath, out _);
+            var byIdx = ResolveByIndex(root, indexPath);
             if (byIdx != IntPtr.Zero && terminalValid(byIdx))
                 return byIdx;
 
@@ -949,12 +1007,10 @@ namespace SekhemaHelper
             return IntPtr.Zero;
         }
 
-        // Resolve via the legacy index path, recording each hop's Flags so the chain can be learned.
-        private static IntPtr ResolveByIndex(IntPtr root, int[] path, out uint[] chain)
+        // Live index walks need only the child addresses. The debug dump reads Flags separately.
+        private static IntPtr ResolveByIndex(IntPtr root, int[] path)
         {
-            chain = Array.Empty<uint>();
             var cur = root;
-            var rec = new uint[path.Length];
             for (int i = 0; i < path.Length; i++)
             {
                 if (!TryChildren(cur, out var first, out var count) || path[i] >= count)
@@ -962,9 +1018,7 @@ namespace SekhemaHelper
                 cur = Mem.Read<IntPtr>(first + path[i] * IntPtr.Size);
                 if (cur == IntPtr.Zero)
                     return IntPtr.Zero;
-                rec[i] = Mem.Read<uint>(cur + UiElementFlagsOffset);
             }
-            chain = rec;
             return cur;
         }
 
@@ -1042,10 +1096,8 @@ namespace SekhemaHelper
             drawList.AddText(pos, ImGuiHelper.Color(new Vector4(0.5f, 1f, 0.6f, 1f)), text);
         }
 
-        private void DebugHud(ImDrawListPtr drawList, string text)
+        private static void DebugHud(ImDrawListPtr drawList, string text)
         {
-            if (!Settings.DebugEnable)
-                return;
             var pos = new Vector2(20f, 120f);
             var size = ImGui.CalcTextSize(text);
             drawList.AddRectFilled(pos - new Vector2(4, 2), pos + size + new Vector2(4, 2),

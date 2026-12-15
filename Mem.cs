@@ -155,6 +155,13 @@ namespace SekhemaHelper
             return result;
         }
 
+        internal static bool ReadInto(IntPtr address, byte[] buffer)
+        {
+            EnsureHandle();
+            return handle != IntPtr.Zero && ProcessMemoryUtilities.Managed.NativeWrapper.ReadProcessMemoryArray(
+                handle, address, buffer, out IntPtr read) && read.ToInt64() == buffer.Length;
+        }
+
         public static byte[] ReadBytes(IntPtr address, int count)
         {
             if (address == IntPtr.Zero || count <= 0 || count > 4096)

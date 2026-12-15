@@ -1,3 +1,4 @@
+#nullable enable
 using System.Text;
 
 namespace SekhemaHelper
@@ -41,34 +42,40 @@ namespace SekhemaHelper
 
         public WeightCalculator(SekhemaHelperSettings settings) => this.settings = settings;
 
-        public (double weight, string debug) Calculate(SekhemaRoom room)
+        internal readonly record struct Contribution(double Room, double Affliction, double Reward, string? Suppression);
+
+        public (double weight, string debug) Calculate(SekhemaRoom room) => Calculate(room, true, out _);
+
+        internal (double weight, string debug) Calculate(SekhemaRoom room, bool includeDebug, out Contribution contribution)
         {
-            debug.Clear();
+            contribution = default;
             if (room == null)
                 return (0, string.Empty);
 
             var profile = settings.Profiles.TryGetValue(settings.CurrentProfile, out var p)
                 ? p : ProfileContent.CreateDefaultProfile();
 
-            double weight = 1_000_000;
-            weight += RoomTypeWeight(room, profile);
-            weight += AfflictionWeight(room, profile);
-            weight += RewardWeight(room, profile);
+            var log = includeDebug ? this.debug.Clear() : null;
+            double type = RoomTypeWeight(room, profile, log);
+            double curse = AfflictionWeight(room, profile, log);
+            double reward = RewardWeight(room, profile, log, out var suppression);
+            contribution = new(type, curse, reward, suppression);
+            double weight = 1_000_000 + type + curse + reward;
             // Connectivity is NOT folded into the additive weight. As a flat +100 for >1 exit it
             // could override a better reward (two rooms feeding the SAME next room — the worse-reward one
             // winning on connectivity). It is now a strict TIE-BREAKER in PathFinder (reward first, then
             // connectivity), so it only steers among reward-equal routes. Shown here for info only.
-            AppendConnectivityDebug(room);
-            return (weight, debug.ToString());
+            log?.AppendLine($"Connectivity:{room.NextConnections.Count} (tiebreak)");
+            return (weight, log?.ToString() ?? string.Empty);
         }
 
-        private double RoomTypeWeight(SekhemaRoom room, ProfileContent profile)
+        private static double RoomTypeWeight(SekhemaRoom room, ProfileContent profile, StringBuilder? log)
         {
             if (string.IsNullOrEmpty(room.RoomType))
                 return 0;
             if (profile.RoomTypeWeights.TryGetValue(room.RoomType, out var w))
             {
-                debug.AppendLine($"{room.RoomType}:{w}");
+                log?.AppendLine($"{room.RoomType}:{w}");
                 return w;
             }
             return 0;
@@ -78,7 +85,7 @@ namespace SekhemaHelper
         // affliction, distinct from the player's active effects (that detection was removed — no stable
         // read). Stat-removing curses are weighted dynamically by the player's defensive profile; the
         // rest fall through to the static profile table. Absent names contribute 0.
-        private double AfflictionWeight(SekhemaRoom room, ProfileContent profile)
+        private double AfflictionWeight(SekhemaRoom room, ProfileContent profile, StringBuilder? log)
         {
             if (string.IsNullOrEmpty(room.Affliction))
                 return 0;
@@ -86,16 +93,16 @@ namespace SekhemaHelper
             var dyn = DynamicAffliction(room.Affliction);
             if (dyn.HasValue)
             {
-                debug.AppendLine($"{room.Affliction}:{dyn.Value:F0} (dyn)");
+                log?.AppendLine($"{room.Affliction}:{dyn.Value:F0} (dyn)");
                 return dyn.Value;
             }
             if (profile.AfflictionWeights != null && profile.AfflictionWeights.TryGetValue(room.Affliction, out var w))
             {
-                debug.AppendLine($"{room.Affliction}:{w}");
+                log?.AppendLine($"{room.Affliction}:{w}");
                 return w;
             }
             // Unknown affliction: still flag its presence so the advice isn't silently blind to it.
-            debug.AppendLine($"{room.Affliction}:0 (unlisted)");
+            log?.AppendLine($"{room.Affliction}:0 (unlisted)");
             return 0;
         }
 
@@ -130,8 +137,9 @@ namespace SekhemaHelper
             return pool > 0 ? EnergyShield / pool : 0;
         }
 
-        private double RewardWeight(SekhemaRoom room, ProfileContent profile)
+        private double RewardWeight(SekhemaRoom room, ProfileContent profile, StringBuilder? log, out string? suppression)
         {
+            suppression = null;
             if (string.IsNullOrEmpty(room.Reward) || !profile.RewardWeights.TryGetValue(room.Reward, out var w))
                 return 0;
 
@@ -145,17 +153,19 @@ namespace SekhemaHelper
             if (settings.SuppressMerchantLowWater && room.Reward == "Merchant" &&
                 Water >= 0 && Water < settings.MerchantWaterThreshold)
             {
-                debug.AppendLine($"{room.Reward}:{SuppressedRewardPenalty:F0} (low water {Water}<{settings.MerchantWaterThreshold})");
+                suppression = "low-water";
+                log?.AppendLine($"{room.Reward}:{SuppressedRewardPenalty:F0} (low water {Water}<{settings.MerchantWaterThreshold})");
                 return SuppressedRewardPenalty;
             }
             if (settings.SuppressHonourRestoreHighPct && IsHonourShrineReward(room.Reward) &&
                 HonourPct >= 0 && HonourPct > settings.HonourRestoreThresholdPct)
             {
-                debug.AppendLine($"{room.Reward}:{SuppressedRewardPenalty:F0} (honour {HonourPct:F0}%>{settings.HonourRestoreThresholdPct}%)");
+                suppression = "high-honour";
+                log?.AppendLine($"{room.Reward}:{SuppressedRewardPenalty:F0} (honour {HonourPct:F0}%>{settings.HonourRestoreThresholdPct}%)");
                 return SuppressedRewardPenalty;
             }
 
-            debug.AppendLine($"{room.Reward}:{w}");
+            log?.AppendLine($"{room.Reward}:{w}");
             return w;
         }
 
@@ -164,10 +174,5 @@ namespace SekhemaHelper
         // must not be suppressed by the honour rule.
         private static bool IsHonourShrineReward(string reward) =>
             reward.StartsWith("Honour", System.StringComparison.Ordinal);
-
-        // Connectivity (number of forward exits) is consumed by PathFinder as a lexicographic
-        // tie-breaker, not as a weight. Shown in the room debug text for visibility only.
-        private void AppendConnectivityDebug(SekhemaRoom room)
-            => debug.AppendLine($"Connectivity:{room.NextConnections.Count} (tiebreak)");
     }
 }

@@ -15,10 +15,16 @@ namespace SekhemaHelper
     {
         private const double RewardEps = 1e-6;
 
+        internal readonly record struct Ranking(double Total, double? Alternative, long Connectivity, bool RewardTie);
+
         public static List<(int layer, int room)> FindBestPath(
             SekhemaFloor floor,
-            IReadOnlyDictionary<(int, int), double> weights)
+            IReadOnlyDictionary<(int, int), double> weights) => FindBestPath(floor, weights, out _);
+
+        internal static List<(int layer, int room)> FindBestPath(
+            SekhemaFloor floor, IReadOnlyDictionary<(int, int), double> weights, out Ranking ranking)
         {
+            ranking = default;
             var result = new List<(int, int)>();
             if (floor == null || floor.Layers.Count == 0)
                 return result;
@@ -41,6 +47,12 @@ namespace SekhemaHelper
             var dpR = new Dictionary<(int, int), double>();
             var dpC = new Dictionary<(int, int), long>();
             var from = new Dictionary<(int, int), int>();
+            // A runner-up can converge on the very same boss room as the best path.
+            var runners = new Dictionary<(int, int), double>();
+            void Consider((int, int) key, double score)
+            {
+                if (!runners.TryGetValue(key, out double old) || score > old) runners[key] = score;
+            }
 
             if (startR >= 0 && startR < floor.Layers[startL].Count)
             {
@@ -72,12 +84,17 @@ namespace SekhemaHelper
                             continue;
                         double candR = baseR + W(weights, l, t);
                         long candC = baseC + Conn(floor, l, t);
-                        if (!dpR.ContainsKey((l, t)) || Better(candR, candC, dpR[(l, t)], dpC[(l, t)]))
+                        bool reached = dpR.TryGetValue((l, t), out var old);
+                        if (!reached || Better(candR, candC, old, dpC[(l, t)]))
                         {
+                            if (reached) Consider((l, t), old);
                             dpR[(l, t)] = candR;
                             dpC[(l, t)] = candC;
                             from[(l, t)] = s;
                         }
+                        else if (from[(l, t)] != s) Consider((l, t), candR);
+                        if (runners.TryGetValue((l - 1, s), out var second))
+                            Consider((l, t), second + W(weights, l, t));
                     }
                 }
             }
@@ -107,6 +124,13 @@ namespace SekhemaHelper
                 }
             if (bestRoom < 0)
                 return result;
+
+            for (int r = 0; r < floor.Layers[lastLayer].Count; r++)
+                if (r != bestRoom && dpR.TryGetValue((lastLayer, r), out var score))
+                    Consider((lastLayer, bestRoom), score);
+            bool hasAlternative = runners.TryGetValue((lastLayer, bestRoom), out var alternative);
+            ranking = new(bestR, hasAlternative ? alternative : null, bestC,
+                hasAlternative && System.Math.Abs(bestR - alternative) <= RewardEps);
 
             // Reconstruct back to the start room (the player's current position).
             int cl = lastLayer, cr2 = bestRoom;
